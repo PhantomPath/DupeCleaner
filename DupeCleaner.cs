@@ -1,4 +1,4 @@
-// DupeCleaner - finds identical files across two folders and removes the copies you don't prefer.
+// DupeCleaner - finds identical files across two sets of folders and removes the copies you don't prefer.
 // Builds with the C# 5 compiler included in Windows (see build.cmd).
 using System;
 using System.Collections.Concurrent;
@@ -23,13 +23,33 @@ using Microsoft.Win32.SafeHandles;
 
 namespace DupeCleaner
 {
-    public enum KeepRule { Oldest, Newest, FolderA, FolderB }
+    public enum KeepRule { Oldest, Newest, SetA, SetB }
     public enum CleanupMode { Recycle, MoveToFolder, Permanent }
+
+    // One folder in set A or B.
+    public sealed class Root
+    {
+        public string Path;
+        public int Side;            // 0 = set A, 1 = set B
+        public bool Recurse;        // include subfolders
+        public string Label;        // unique name within the set, used when moving duplicates elsewhere
+
+        public Root(string path, int side, bool recurse) { Path = Scanner.Normalize(path); Side = side; Recurse = recurse; }
+
+        // True if every file in the other folder is also reached through this one.
+        public bool Covers(Root o)
+        {
+            string x = Path.TrimEnd('\\') + "\\", y = o.Path.TrimEnd('\\') + "\\";
+            if (x.Equals(y, StringComparison.OrdinalIgnoreCase)) return Recurse || !o.Recurse;
+            return Recurse && y.StartsWith(x, StringComparison.OrdinalIgnoreCase);
+        }
+    }
 
     public sealed class Entry
     {
         public string Path;
-        public int Side;            // 0 = folder A, 1 = folder B
+        public Root Root;
+        public int Side { get { return Root.Side; } }
         public long Size;
         public long Created, Modified;  // FILETIME, UTC
         public uint Volume;
@@ -44,8 +64,8 @@ namespace DupeCleaner
 
     public sealed class ScanResult
     {
-        public string RootA, RootB;
-        public bool WithinFolders;
+        public List<Root> Roots;
+        public bool WithinSets;
         public List<Group> Groups = new List<Group>();
         public List<string> Problems = new List<string>();
         public int FileCount, CloudSkipped;
@@ -79,40 +99,63 @@ namespace DupeCleaner
             return x.StartsWith(y, StringComparison.OrdinalIgnoreCase) || y.StartsWith(x, StringComparison.OrdinalIgnoreCase);
         }
 
-        public static ScanResult Scan(string rootA, string rootB, bool within, Progress pr, CancellationToken ct)
+        // Drops folders already covered by another in the same set, and refuses sets that share files.
+        public static List<Root> Prepare(IEnumerable<Root> input)
+        {
+            var roots = new List<Root>();
+            foreach (var r in input)
+            {
+                if (roots.Any(o => o.Side == r.Side && o.Covers(r))) continue;
+                roots.RemoveAll(o => o.Side == r.Side && r.Covers(o));
+                roots.Add(r);
+            }
+            foreach (var a in roots.Where(r => r.Side == 0))
+                foreach (var b in roots.Where(r => r.Side == 1))
+                    if (a.Covers(b) || b.Covers(a))
+                        throw new ArgumentException("The same files can't be in both sets. These folders overlap:\n\nSet A: " + a.Path + "\nSet B: " + b.Path);
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in roots)
+            {
+                string leaf = r.Path.Substring(r.Path.TrimEnd('\\').LastIndexOf('\\') + 1).Trim('\\', ':'), label = leaf;
+                for (int n = 2; !used.Add(r.Side + label); n++) label = leaf + " (" + n + ")";
+                r.Label = label;
+            }
+            return roots;
+        }
+
+        public static ScanResult Scan(IEnumerable<Root> folders, bool within, Progress pr, CancellationToken ct)
         {
             var sw = Stopwatch.StartNew();
-            var res = new ScanResult { RootA = Normalize(rootA), RootB = Normalize(rootB), WithinFolders = within };
-            if (Overlaps(res.RootA, res.RootB))
-                throw new ArgumentException("The two folders must be separate: one can't be the same as, or inside, the other.");
+            var res = new ScanResult { Roots = Prepare(folders), WithinSets = within };
             var problems = new ConcurrentQueue<string>();
 
             // 1. List files. Size and dates come with the directory listing, so nothing is opened yet.
             pr.Stage = "Listing files";
-            var lists = new[] { new List<Entry>(), new List<Entry>() };
-            var cloud = new int[2];
-            Parallel.Invoke(
-                () => List(res.RootA, 0, lists[0], ref cloud[0], problems, pr, ct),
-                () => List(res.RootB, 1, lists[1], ref cloud[1], problems, pr, ct));
-            ct.ThrowIfCancellationRequested();
-            res.FileCount = lists[0].Count + lists[1].Count;
-            res.CloudSkipped = cloud[0] + cloud[1];
+            var all = new List<Entry>();
+            PerDrive(res.Roots, r => r, (g, workers) =>
+                Parallel.ForEach(g, new ParallelOptions { MaxDegreeOfParallelism = workers, CancellationToken = ct }, root =>
+                {
+                    var found = new List<Entry>(); int cloud = 0;
+                    List(root, found, ref cloud, problems, pr, ct);
+                    lock (all) { all.AddRange(found); res.CloudSkipped += cloud; }
+                }), ct);
+            res.FileCount = all.Count;
 
             // 2. Only files sharing a size can be identical.
-            var buckets = Candidates(lists[0].Concat(lists[1]).GroupBy(e => e.Size), within);
+            var buckets = Candidates(all.GroupBy(e => e.Size), within);
 
             // 3. Hash the start and end of each candidate, which rules out most same-size files cheaply.
             var files = buckets.SelectMany(b => b).ToList();
             pr.Stage = "Quick check";
             pr.Total = files.Sum(e => SampleCost(e)); pr.Done = 0;
-            HashAll(files, false, res, problems, pr, ct);
+            HashAll(files, false, problems, pr, ct);
             buckets = Candidates(files.Where(e => e.Key != null).GroupBy(e => e.Size + e.Key), within);
 
             // 4. Hash full contents of whatever still matches.
             files = buckets.SelectMany(b => b).Where(e => !e.FullyHashed).ToList();
             pr.Stage = "Comparing full contents";
             pr.Done = 0; pr.Total = files.Sum(e => e.Size);
-            HashAll(files, true, res, problems, pr, ct);
+            HashAll(files, true, problems, pr, ct);
 
             foreach (var g in Candidates(buckets.SelectMany(b => b).Where(e => e.Key != null).GroupBy(e => e.Size + e.Key), within))
             {
@@ -141,10 +184,10 @@ namespace DupeCleaner
             return groups.Select(g => g.ToList()).Where(l => Qualifies(l, within)).ToList();
         }
 
-        static void List(string root, int side, List<Entry> into, ref int cloud, ConcurrentQueue<string> problems, Progress pr, CancellationToken ct)
+        static void List(Root root, List<Entry> into, ref int cloud, ConcurrentQueue<string> problems, Progress pr, CancellationToken ct)
         {
             var stack = new Stack<string>();
-            stack.Push(root);
+            stack.Push(root.Path);
             while (stack.Count > 0)
             {
                 ct.ThrowIfCancellationRequested();
@@ -169,14 +212,14 @@ namespace DupeCleaner
                         if ((d.dwFileAttributes & 0x10) != 0)
                         {
                             bool hidden = (d.dwFileAttributes & 2) != 0;
-                            if (!(system && hidden)) stack.Push(prefix + d.cFileName);
+                            if (root.Recurse && !(system && hidden)) stack.Push(prefix + d.cFileName);
                             continue;
                         }
                         long size = ((long)d.nFileSizeHigh << 32) | d.nFileSizeLow;
                         if (system || size == 0) continue;
                         // Online-only (OneDrive etc.): reading would trigger a download.
                         if ((d.dwFileAttributes & (0x1000 | 0x40000 | 0x400000)) != 0) { cloud++; continue; }
-                        into.Add(new Entry { Path = prefix + d.cFileName, Side = side, Size = size, Created = d.ftCreationTime, Modified = d.ftLastWriteTime });
+                        into.Add(new Entry { Path = prefix + d.cFileName, Root = root, Size = size, Created = d.ftCreationTime, Modified = d.ftLastWriteTime });
                         Interlocked.Increment(ref pr.Files);
                     } while (Native.FindNextFile(h, out d));
                     int end = Marshal.GetLastWin32Error();
@@ -188,11 +231,19 @@ namespace DupeCleaner
         static long SampleCost(Entry e) { return e.Size <= WholeReadLimit ? e.Size : 2 * SampleBlock; }
 
         // Each drive gets its own worker pool: many workers on SSDs, one on spinning disks to avoid seeking.
-        static void HashAll(List<Entry> files, bool full, ScanResult res, ConcurrentQueue<string> problems, Progress pr, CancellationToken ct)
+        static void PerDrive<T>(IEnumerable<T> items, Func<T, Root> rootOf, Action<IEnumerable<T>, int> work, CancellationToken ct)
         {
-            var jobs = files.GroupBy(e => Path.GetPathRoot(e.Side == 0 ? res.RootA : res.RootB).ToUpperInvariant()).Select(g => (Action)(() =>
+            var jobs = items.GroupBy(i => Path.GetPathRoot(rootOf(i).Path).ToUpperInvariant())
+                            .Select(g => (Action)(() => work(g, Native.SuggestedWorkers(g.Key)))).ToArray();
+            try { if (jobs.Length > 0) Parallel.Invoke(jobs); }
+            catch (AggregateException) { ct.ThrowIfCancellationRequested(); throw; }
+            ct.ThrowIfCancellationRequested();
+        }
+
+        static void HashAll(List<Entry> files, bool full, ConcurrentQueue<string> problems, Progress pr, CancellationToken ct)
+        {
+            PerDrive(files, e => e.Root, (g, workers) =>
             {
-                int workers = Native.SuggestedWorkers(g.Key);
                 var ordered = workers > 1 && full ? g.OrderByDescending(e => e.Size) : g.OrderBy(e => e.Path, StringComparer.OrdinalIgnoreCase);
                 Parallel.ForEach(
                     Partitioner.Create(ordered, EnumerablePartitionerOptions.NoBuffering),
@@ -200,10 +251,7 @@ namespace DupeCleaner
                     () => new Worker(),
                     (e, state, w) => { HashOne(e, full, w, problems, pr, ct); return w; },
                     w => w.Dispose());
-            })).ToArray();
-            try { if (jobs.Length > 0) Parallel.Invoke(jobs); }
-            catch (AggregateException) { ct.ThrowIfCancellationRequested(); throw; }
-            ct.ThrowIfCancellationRequested();
+            }, ct);
         }
 
         sealed class Worker : IDisposable
@@ -277,15 +325,15 @@ namespace DupeCleaner
             {
                 Entry keep = g.Files[0];
                 foreach (var e in g.Files) if (Better(e, keep, rule)) keep = e;
-                // When only comparing A with B, extra copies on the keeper's own side are left alone.
-                foreach (var e in g.Files) e.Remove = e != keep && (res.WithinFolders || e.Side != keep.Side);
+                // When only comparing A with B, extra copies in the keeper's own set are left alone.
+                foreach (var e in g.Files) e.Remove = e != keep && (res.WithinSets || e.Side != keep.Side);
             }
         }
 
         static bool Better(Entry x, Entry y, KeepRule rule)
         {
-            if (rule == KeepRule.FolderA && x.Side != y.Side) return x.Side == 0;
-            if (rule == KeepRule.FolderB && x.Side != y.Side) return x.Side == 1;
+            if (rule == KeepRule.SetA && x.Side != y.Side) return x.Side == 0;
+            if (rule == KeepRule.SetB && x.Side != y.Side) return x.Side == 1;
             int sign = rule == KeepRule.Newest ? -1 : 1;
             int c = x.Created.CompareTo(y.Created) * sign;
             if (c == 0) c = x.Modified.CompareTo(y.Modified) * sign;
@@ -330,7 +378,7 @@ namespace DupeCleaner
                 {
                     if (!Unchanged(v)) { r.Problems.Add(v.Path + " - left alone: changed, missing or in use since the scan"); pr.Done++; continue; }
                     if (mode == CleanupMode.Recycle) { batch.Add(v); continue; }
-                    int err = mode == CleanupMode.Permanent ? Delete(v.Path) : Move(v, scan, moveTo);
+                    int err = mode == CleanupMode.Permanent ? Delete(v.Path) : Move(v, moveTo);
                     if (err == 0) Ok(r, v); else r.Problems.Add(v.Path + " - " + new Win32Exception(err).Message);
                     pr.Done++;
                 }
@@ -341,7 +389,7 @@ namespace DupeCleaner
             if (removeEmpty)
                 foreach (var e in r.Removed)
                 {
-                    string root = e.Side == 0 ? scan.RootA : scan.RootB;
+                    string root = e.Root.Path;
                     string dir = Path.GetDirectoryName(e.Path);
                     // RemoveDirectory only succeeds on empty folders, so this stops at the first one in use.
                     while (dir != null && dir.Length > root.Length && Native.RemoveDirectory(Native.Long(dir))) dir = Path.GetDirectoryName(dir);
@@ -378,10 +426,9 @@ namespace DupeCleaner
             return err;
         }
 
-        static int Move(Entry e, ScanResult scan, string moveTo)
+        static int Move(Entry e, string moveTo)
         {
-            string root = e.Side == 0 ? scan.RootA : scan.RootB;
-            string dest = Path.Combine(moveTo, e.Side == 0 ? "Folder A" : "Folder B", e.Path.Substring(root.Length).TrimStart('\\'));
+            string dest = Path.Combine(moveTo, e.Side == 0 ? "Set A" : "Set B", e.Root.Label, e.Path.Substring(e.Root.Path.Length).TrimStart('\\'));
             string dir = Path.GetDirectoryName(dest), stem = Path.GetFileNameWithoutExtension(dest), ext = Path.GetExtension(dest);
             try { Directory.CreateDirectory(Native.Long(dir)); }
             catch (Exception ex) { int c = Marshal.GetHRForException(ex) & 0xFFFF; return c == 0 ? 5 : c; }
@@ -542,8 +589,8 @@ namespace DupeCleaner
 
         // Modern folder picker
         [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")] class FileOpenDialog { }
-        [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-        interface IFileDialog
+        [ComImport, Guid("d57c7288-d4ad-4768-be02-9d969532d960"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IFileOpenDialog
         {
             [PreserveSig] int Show(IntPtr owner);
             void SetFileTypes(); void SetFileTypeIndex(); void GetFileTypeIndex(); void Advise(); void Unadvise();
@@ -553,6 +600,15 @@ namespace DupeCleaner
             void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string t);
             void SetOkButtonLabel(); void SetFileNameLabel();
             void GetResult(out IShellItem i);
+            void AddPlace(); void SetDefaultExtension(); void Close(); void SetClientGuid(); void ClearClientData(); void SetFilter();
+            void GetResults(out IShellItemArray a);
+        }
+        [ComImport, Guid("b63ea76d-1f85-456f-a19c-48159efa858b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IShellItemArray
+        {
+            void BindToHandler(); void GetPropertyStore(); void GetPropertyDescriptionList(); void GetAttributes();
+            void GetCount(out uint n);
+            void GetItemAt(uint i, out IShellItem item);
         }
         [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
         interface IShellItem
@@ -563,34 +619,119 @@ namespace DupeCleaner
         [DllImport("shell32", CharSet = CharSet.Unicode, PreserveSig = false)]
         static extern void SHCreateItemFromParsingName(string p, IntPtr bc, [MarshalAs(UnmanagedType.LPStruct)] Guid iid, out IShellItem item);
 
-        public static string PickFolder(IntPtr owner, string title, string start)
+        // Returns an empty list if cancelled.
+        public static List<string> PickFolders(IntPtr owner, string title, string start, bool multiple)
         {
-            var d = (IFileDialog)new FileOpenDialog();
+            var picked = new List<string>();
+            var d = (IFileOpenDialog)new FileOpenDialog();
             uint o; d.GetOptions(out o);
-            d.SetOptions(o | 0x20 | 0x40);   // folders, file system only
+            d.SetOptions(o | 0x20 | 0x40 | (multiple ? 0x200u : 0u));   // folders, file system only, multi-select
             d.SetTitle(title);
             IShellItem item;
             if (Directory.Exists(start))
                 try { SHCreateItemFromParsingName(start, IntPtr.Zero, typeof(IShellItem).GUID, out item); d.SetFolder(item); } catch (Exception) { }
-            if (d.Show(owner) != 0) return null;
-            string path;
-            d.GetResult(out item);
-            item.GetDisplayName(0x80058000, out path);
-            return path;
+            if (d.Show(owner) != 0) return picked;
+            IShellItemArray items; uint count;
+            d.GetResults(out items);
+            items.GetCount(out count);
+            for (uint i = 0; i < count; i++)
+            {
+                string path;
+                items.GetItemAt(i, out item);
+                item.GetDisplayName(0x80058000, out path);
+                picked.Add(path);
+            }
+            return picked;
         }
     }
 
     // ------------------------------------------------------------------ Window
 
+    // The list of folders making up one set.
+    public sealed class FolderSetPanel : TableLayoutPanel
+    {
+        readonly int side;
+        readonly ListView list = new ListView { View = View.Details, CheckBoxes = true, FullRowSelect = true, HideSelection = false, Dock = DockStyle.Fill, AllowDrop = true, ShowItemToolTips = true, HeaderStyle = ColumnHeaderStyle.Nonclickable };
+        readonly CheckBox chkSub = new CheckBox { Text = "Include subfolders", Checked = true, AutoSize = true, Anchor = AnchorStyles.Left };
+        readonly Button btnAdd = MainForm.Btn("Add folder…"), btnRemove = MainForm.Btn("Remove");
+        string lastFolder = "";
+        bool loading;
+        public event Action SetChanged;
+
+        public FolderSetPanel(int side, float scale)
+        {
+            this.side = side;
+            string name = side == 0 ? "Set A" : "Set B";
+            Dock = DockStyle.Fill; Margin = Padding.Empty; ColumnCount = 4; RowCount = 3;
+            ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            Controls.Add(new Label { Text = name, AutoSize = true, Font = new Font("Segoe UI", 9f, FontStyle.Bold) }, 0, 0);
+            Controls.Add(list, 0, 1); SetColumnSpan(list, 4);
+            Controls.Add(btnAdd, 0, 2); Controls.Add(chkSub, 1, 2); Controls.Add(btnRemove, 3, 2);
+            list.AccessibleName = name + " folders";
+            list.Columns.Add("Subfolders", (int)(76 * scale));
+            list.Columns.Add("Folder", (int)(300 * scale));
+            list.ClientSizeChanged += (s, e) => { int w = list.ClientSize.Width - list.Columns[0].Width; if (w > 50 && list.Columns[1].Width != w) list.Columns[1].Width = w; };
+            list.ItemChecked += (s, e) => { if (!loading) OnSetChanged(); };
+            list.SelectedIndexChanged += (s, e) => btnRemove.Enabled = list.SelectedItems.Count > 0;
+            list.KeyDown += (s, e) => { if (e.KeyCode == Keys.Delete) RemoveSelected(); };
+            list.DragEnter += (s, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy; };
+            list.DragDrop += (s, e) => AddFolders(((string[])e.Data.GetData(DataFormats.FileDrop)).Where(Directory.Exists));
+            btnAdd.Click += (s, e) => AddFolders(Native.PickFolders(FindForm().Handle, "Add folders to " + name, lastFolder, true));
+            btnRemove.Click += (s, e) => RemoveSelected();
+            btnRemove.Enabled = false;
+        }
+
+        // New folders use the "Include subfolders" box; each one can be changed later in the list.
+        public void AddFolders(IEnumerable<string> paths)
+        {
+            bool any = false;
+            loading = true;
+            foreach (var raw in paths)
+            {
+                string p = Scanner.Normalize(raw);
+                var item = list.Items.Cast<ListViewItem>().FirstOrDefault(i => PathOf(i).Equals(p, StringComparison.OrdinalIgnoreCase));
+                if (item == null)
+                {
+                    item = new ListViewItem("") { ToolTipText = p };
+                    item.SubItems.Add(p);
+                    list.Items.Add(item);
+                }
+                item.Checked = chkSub.Checked;
+                lastFolder = p;
+                any = true;
+            }
+            loading = false;
+            if (any) OnSetChanged();
+        }
+
+        void RemoveSelected()
+        {
+            if (list.SelectedItems.Count == 0) return;
+            foreach (ListViewItem i in list.SelectedItems.Cast<ListViewItem>().ToList()) list.Items.Remove(i);
+            btnRemove.Enabled = false;
+            OnSetChanged();
+        }
+
+        void OnSetChanged() { if (SetChanged != null) SetChanged(); }
+        static string PathOf(ListViewItem i) { return i.SubItems[1].Text; }
+        public List<Root> Roots() { return list.Items.Cast<ListViewItem>().Select(i => new Root(PathOf(i), side, i.Checked)).ToList(); }
+    }
+
     public sealed class MainForm : Form
     {
-        readonly TextBox txtA = new TextBox(), txtB = new TextBox();
-        readonly Button btnA = Btn("Browse…"), btnB = Btn("Browse…"), btnScan = Btn("Scan"), btnClean = Btn("Clean up"), btnProblems = Btn("Skipped files…");
-        readonly CheckBox chkWithin = new CheckBox { Text = "Also match duplicates inside the same folder", AutoSize = true, Anchor = AnchorStyles.Left };
+        readonly FolderSetPanel setA, setB;
+        readonly Button btnScan = Btn("Scan"), btnClean = Btn("Clean up"), btnProblems = Btn("Skipped files…");
+        readonly CheckBox chkWithin = new CheckBox { Text = "Also match duplicates inside the same set", AutoSize = true, Anchor = AnchorStyles.Left };
         readonly CheckBox chkEmpty = new CheckBox { Text = "Remove folders left empty", AutoSize = true, Anchor = AnchorStyles.Left };
         readonly RadioButton[] rules =
         {
-            Radio("Oldest created"), Radio("Newest created"), Radio("Copy in Folder A"), Radio("Copy in Folder B")
+            Radio("Oldest created"), Radio("Newest created"), Radio("Copy in Set A"), Radio("Copy in Set B")
         };
         readonly ComboBox cmbMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Anchor = AnchorStyles.Left };
         readonly DataGridView grid = new DataGridView();
@@ -606,7 +747,7 @@ namespace DupeCleaner
         List<string> problems = new List<string>();
         bool closing;
 
-        static Button Btn(string t) { return new Button { Text = t, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(8, 2, 8, 2), Anchor = AnchorStyles.Left | AnchorStyles.Right }; }
+        internal static Button Btn(string t) { return new Button { Text = t, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(8, 2, 8, 2), Anchor = AnchorStyles.Left | AnchorStyles.Right }; }
         static RadioButton Radio(string t) { return new RadioButton { Text = t, AutoSize = true, Anchor = AnchorStyles.Left }; }
         static Label Lbl(string t) { return new Label { Text = t, AutoSize = true, Anchor = AnchorStyles.Left }; }
 
@@ -615,23 +756,32 @@ namespace DupeCleaner
             using (var g = CreateGraphics()) scale = g.DpiX / 96f;
             Text = "DupeCleaner";
             Font = new Font("Segoe UI", 9f);
-            ClientSize = new Size(S(1080), S(680));
-            MinimumSize = new Size(S(820), S(460));
+            ClientSize = new Size(S(1080), S(760));
+            MinimumSize = new Size(S(820), S(560));
             StartPosition = FormStartPosition.CenterScreen;
 
             var top = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 3, Padding = new Padding(S(10), S(10), S(10), S(4)) };
             top.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             top.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             top.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            AddFolderRow(top, 0, "Folder A", txtA, btnA);
-            AddFolderRow(top, 1, "Folder B", txtB, btnB);
-            top.Controls.Add(chkWithin, 1, 2);
-            top.Controls.Add(btnScan, 2, 2);
-            top.Controls.Add(Lbl("Keep"), 0, 3);
+            setA = new FolderSetPanel(0, scale);
+            setB = new FolderSetPanel(1, scale);
+            var sets = new TableLayoutPanel { Dock = DockStyle.Fill, Height = S(180), ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
+            sets.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            sets.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            sets.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            setA.Margin = new Padding(0, 0, S(6), 0);
+            setB.Margin = new Padding(S(6), 0, 0, 0);
+            sets.Controls.Add(setA, 0, 0);
+            sets.Controls.Add(setB, 1, 0);
+            top.Controls.Add(sets, 0, 0);
+            top.SetColumnSpan(sets, 3);
+            top.Controls.Add(Lbl("Keep"), 0, 1);
             var ruleRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = Padding.Empty, Anchor = AnchorStyles.Left };
             ruleRow.Controls.AddRange(rules);
-            top.Controls.Add(ruleRow, 1, 3);
-            top.SetColumnSpan(ruleRow, 2);
+            top.Controls.Add(ruleRow, 1, 1);
+            top.Controls.Add(btnScan, 2, 1);
+            top.Controls.Add(chkWithin, 1, 2);
 
             var bottom = new TableLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, ColumnCount = 6, Padding = new Padding(S(10), S(6), S(10), S(8)) };
             for (int i = 0; i < 6; i++) bottom.ColumnStyles.Add(i == 3 ? new ColumnStyle(SizeType.Percent, 100) : new ColumnStyle(SizeType.AutoSize));
@@ -659,37 +809,31 @@ namespace DupeCleaner
 
             rules[0].Checked = true;
             foreach (var r in rules) r.CheckedChanged += (s, e) => { if (((RadioButton)s).Checked) ReapplyRule(); };
-            btnA.Click += (s, e) => Browse(txtA, "Choose folder A");
-            btnB.Click += (s, e) => Browse(txtB, "Choose folder B");
+
             btnScan.Click += async (s, e) => { if (cts != null) cts.Cancel(); else await ScanAsync(); };
             btnClean.Click += async (s, e) => { if (cts == null) await CleanAsync(); };
             btnProblems.Click += (s, e) => ShowProblems();
             timer.Tick += (s, e) => ShowProgress();
             FormClosing += (s, e) => { if (cts != null) { closing = true; cts.Cancel(); e.Cancel = true; } };
             btnProblems.Visible = false;
-            if (args.Length > 0) txtA.Text = args[0];
-            if (args.Length > 1) txtB.Text = args[1];
-            lblStatus.Text = "Choose two folders, then scan. Nothing is removed until you click Clean up.";
+            if (args.Length > 0) setA.AddFolders(args.Take(1));
+            if (args.Length > 1) setB.AddFolders(args.Skip(1).Take(1));
+            setA.SetChanged += SetsChanged;
+            setB.SetChanged += SetsChanged;
+            lblStatus.Text = "Add folders to both sets, then scan. Nothing is removed until you click Clean up.";
             UpdateCleanButton();
         }
 
         int S(int px) { return (int)(px * scale); }
 
-        void AddFolderRow(TableLayoutPanel t, int row, string label, TextBox box, Button browse)
+        // Results always describe the folders shown, so editing a set clears them.
+        void SetsChanged()
         {
-            box.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-            box.AllowDrop = true;
-            box.DragEnter += (s, e) => { if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy; };
-            box.DragDrop += (s, e) => { var f = (string[])e.Data.GetData(DataFormats.FileDrop); if (Directory.Exists(f[0])) box.Text = f[0]; };
-            t.Controls.Add(Lbl(label), 0, row);
-            t.Controls.Add(box, 1, row);
-            t.Controls.Add(browse, 2, row);
-        }
-
-        void Browse(TextBox box, string title)
-        {
-            string p = Native.PickFolder(Handle, title, box.Text);
-            if (p != null) box.Text = p;
+            if (result == null) return;
+            result = null;
+            btnProblems.Visible = false;
+            Reload();
+            lblStatus.Text = "Folders changed. Scan again to update the results.";
         }
 
         // ---- grid
@@ -709,7 +853,7 @@ namespace DupeCleaner
             grid.RowTemplate.Height = S(24);
             typeof(Control).GetProperty("DoubleBuffered", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(grid, true, null);
             grid.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "Remove", Width = S(62) });
-            AddCol("Folder", 56, false); AddCol("Name", 230, false); AddCol("Location", 330, false);
+            AddCol("Set", 56, false); AddCol("Name", 230, false); AddCol("Location", 330, false);
             AddCol("Size", 80, true); AddCol("Created", 145, false); AddCol("Modified", 145, false);
             grid.Columns[3].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
             grid.Columns[3].MinimumWidth = S(150);
@@ -728,6 +872,7 @@ namespace DupeCleaner
             grid.KeyDown += (s, e) => { if (e.KeyCode == Keys.Space) { Toggle(Selected()); e.Handled = true; } };
 
             var menu = new ContextMenuStrip();
+            var open = menu.Items.Add("Open file", null, (s, e) => { foreach (var f in Selected().Take(1)) OpenFile(f); });
             menu.Items.Add("Show in File Explorer", null, (s, e) => { foreach (var f in Selected().Take(1)) Reveal(f); });
             menu.Items.Add("Keep this one, remove its duplicates", null, (s, e) =>
             {
@@ -736,7 +881,7 @@ namespace DupeCleaner
                 Changed();
             });
             menu.Items.Add("Tick / untick selected (Space)", null, (s, e) => Toggle(Selected()));
-            menu.Opening += (s, e) => { if (grid.SelectedRows.Count == 0) e.Cancel = true; };
+            menu.Opening += (s, e) => { if (grid.SelectedRows.Count == 0) e.Cancel = true; open.Enabled = grid.SelectedRows.Count == 1; };
             grid.ContextMenuStrip = menu;
             grid.CellMouseDown += (s, e) =>
             {
@@ -773,6 +918,18 @@ namespace DupeCleaner
             bool v = !files[0].Remove;
             foreach (var f in files) f.Remove = v;
             Changed();
+        }
+
+        // Opens the file in its default app, as double-clicking it in File Explorer would.
+        void OpenFile(Entry f)
+        {
+            try { using (Process.Start(new ProcessStartInfo(f.Path) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(f.Path) })) { } }
+            catch (Exception ex)
+            {
+                var w = ex as Win32Exception;
+                if (w != null && w.NativeErrorCode == 1223) return;   // the user cancelled a Windows prompt
+                MessageBox.Show(this, "Couldn't open this file:\n" + f.Path + "\n\n" + ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         void Reveal(Entry f) { Process.Start("explorer.exe", "/select,\"" + f.Path + "\""); }
@@ -820,7 +977,7 @@ namespace DupeCleaner
             else { cts.Dispose(); cts = null; timer.Stop(); }
             btnScan.Text = busy ? "Cancel" : "Scan";
             btnScan.Enabled = true;
-            foreach (Control c in new Control[] { txtA, txtB, btnA, btnB, chkWithin, chkEmpty, cmbMode, btnProblems }) c.Enabled = !busy;
+            foreach (Control c in new Control[] { setA, setB, chkWithin, chkEmpty, cmbMode, btnProblems }) c.Enabled = !busy;
             foreach (var r in rules) r.Enabled = !busy;
             bar.Visible = busy;
             UpdateCleanButton();
@@ -840,13 +997,12 @@ namespace DupeCleaner
 
         async Task ScanAsync()
         {
-            string a, b;
+            List<Root> roots = setA.Roots().Concat(setB.Roots()).ToList();
             try
             {
-                if (txtA.Text.Trim() == "" || txtB.Text.Trim() == "") throw new ArgumentException("Choose both folders first.");
-                a = Scanner.Normalize(txtA.Text); b = Scanner.Normalize(txtB.Text);
-                foreach (var d in new[] { a, b }) if (!Directory.Exists(d)) throw new ArgumentException("Folder not found:\n" + d);
-                if (Scanner.Overlaps(a, b)) throw new ArgumentException("The two folders must be separate: one can't be the same as, or inside, the other.");
+                if (roots.All(r => r.Side == 1) || roots.All(r => r.Side == 0)) throw new ArgumentException("Add at least one folder to each set first.");
+                foreach (var r in roots) if (!Directory.Exists(r.Path)) throw new ArgumentException("Folder not found:\n" + r.Path);
+                Scanner.Prepare(roots);
             }
             catch (Exception ex) { MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
 
@@ -857,7 +1013,7 @@ namespace DupeCleaner
             try
             {
                 bool within = chkWithin.Checked; var p = progress; var ct = cts.Token;
-                result = await Task.Run(() => Scanner.Scan(a, b, within, p, ct));
+                result = await Task.Run(() => Scanner.Scan(roots, within, p, ct));
                 problems = result.Problems;
                 status = string.Format("{0:N0} files scanned in {1:0.0} s. {2}", result.FileCount, result.Elapsed.TotalSeconds,
                     result.Groups.Count == 0 ? "No duplicates found." : result.Groups.Count.ToString("N0") + (result.Groups.Count == 1 ? " set" : " sets") + " of duplicates.");
@@ -886,7 +1042,7 @@ namespace DupeCleaner
                 MessageBox.Show(this, string.Format("{0:N0} set(s) have every copy ticked. Leave at least one copy unticked in each set.", allTicked), Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            if (mode == CleanupMode.Recycle && ticked.Any(f => !Native.HasRecycleBin(f.Side == 0 ? result.RootA : result.RootB)))
+            if (mode == CleanupMode.Recycle && ticked.Any(f => !Native.HasRecycleBin(f.Root.Path)))
             {
                 MessageBox.Show(this, "Some ticked files are on a network or removable drive, which has no Recycle Bin. Choose \"Move to another folder\" or \"Delete permanently\" instead.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
@@ -894,16 +1050,16 @@ namespace DupeCleaner
             string dest = null;
             if (mode == CleanupMode.MoveToFolder)
             {
-                dest = Native.PickFolder(Handle, "Choose where to move the duplicates", "");
+                dest = Native.PickFolders(Handle, "Choose where to move the duplicates", "", false).FirstOrDefault();
                 if (dest == null) return;
-                if (Scanner.Overlaps(dest, result.RootA) || Scanner.Overlaps(dest, result.RootB))
+                if (result.Roots.Any(r => Scanner.Overlaps(dest, r.Path)))
                 {
-                    MessageBox.Show(this, "Choose a folder outside Folder A and Folder B.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(this, "Choose a folder outside the folders in Set A and Set B.", Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
             }
             string what = mode == CleanupMode.Recycle ? "Move {0:N0} file(s) to the Recycle Bin?" : mode == CleanupMode.Permanent ? "Permanently delete {0:N0} file(s)? This can't be undone." : "Move {0:N0} file(s) to " + dest.Replace("{", "{{").Replace("}", "}}") + "?";
-            string msg = string.Format(what, ticked.Count) + string.Format("\n\nFrom Folder A: {0:N0}\nFrom Folder B: {1:N0}\nTotal size: {2}",
+            string msg = string.Format(what, ticked.Count) + string.Format("\n\nFrom Set A: {0:N0}\nFrom Set B: {1:N0}\nTotal size: {2}",
                 ticked.Count(f => f.Side == 0), ticked.Count(f => f.Side == 1), Bytes(ticked.Sum(f => f.Size)));
             if (MessageBox.Show(this, msg, "Clean up", MessageBoxButtons.OKCancel, mode == CleanupMode.Permanent ? MessageBoxIcon.Warning : MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
 
@@ -918,7 +1074,7 @@ namespace DupeCleaner
                 th.Start();
                 var r = await tcs.Task;
                 foreach (var g in result.Groups) g.Files.RemoveAll(r.Removed.Contains);
-                result.Groups.RemoveAll(g => !Scanner.Qualifies(g.Files, result.WithinFolders));
+                result.Groups.RemoveAll(g => !Scanner.Qualifies(g.Files, result.WithinSets));
                 problems = r.Problems;
                 status = string.Format("{0}{1:N0} files {2} ({3}).", r.Cancelled ? "Stopped early. " : "", r.Removed.Count,
                     mode == CleanupMode.Recycle ? "moved to the Recycle Bin" : mode == CleanupMode.Permanent ? "deleted" : "moved", Bytes(r.Bytes));
